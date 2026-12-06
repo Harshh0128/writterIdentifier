@@ -1,6 +1,7 @@
 """Streamlit entry point for the local handwriting checker."""
 
 import logging
+import os
 import sqlite3
 from dataclasses import dataclass, replace
 from html import escape
@@ -10,6 +11,7 @@ import streamlit as st
 
 from handwriting.config import DATA_DIR, MAX_UPLOAD_MB, MODEL_VERSION, MatchSettings, load_match_settings
 from handwriting.language_detection import LANGUAGES, SCRIPTS, IndraRecognizer, ModelUnavailable
+from handwriting.mongo_storage import MongoSampleStore, StorageError
 from handwriting.pipeline import Analysis, analyze
 from handwriting.preprocessing import PdfUpload, Upload, UploadError, load_upload, page_fingerprint, pdf_page_hash
 from handwriting.storage import ConfirmWriter, DuplicatePage, MatchEvidence, SampleStore, UploadFile, UploadMatch, Writer
@@ -19,6 +21,7 @@ from handwriting.writer_matching import (
 )
 
 LOGGER = logging.getLogger(__name__)
+Storage = SampleStore | MongoSampleStore
 STYLESHEET = Path(__file__).with_name("styles.css")
 PAGE_PICKER_LIMIT = 24
 PRINT_OUTPUT_LABEL = "Output"
@@ -60,16 +63,29 @@ class PageMatch:
         return self.writer or Writer(first.writer_id, first.name)
 
 
-def current_sample_store(store: SampleStore) -> bool:
+def current_sample_store(store: Storage) -> bool:
     # Streamlit can reload the storage module while retaining cached resources.
     from handwriting.storage import SampleStore as LoadedSampleStore
+    from handwriting.mongo_storage import MongoSampleStore as LoadedMongoSampleStore
 
-    return type(store) is LoadedSampleStore
+    backend = os.environ.get("HANDWRITING_STORAGE_BACKEND", "mongodb").lower()
+    if backend == "sqlite":
+        return type(store) is LoadedSampleStore
+    return backend == "mongodb" and type(store) is LoadedMongoSampleStore
 
 
 @st.cache_resource(validate=current_sample_store)
-def sample_store(data_dir: Path) -> SampleStore:
-    store = SampleStore(data_dir)
+def sample_store(data_dir: Path) -> Storage:
+    backend = os.environ.get("HANDWRITING_STORAGE_BACKEND", "mongodb").lower()
+    if backend == "sqlite":
+        store = SampleStore(data_dir)
+    elif backend == "mongodb":
+        store = MongoSampleStore(
+            os.environ.get("MONGODB_URI", ""),
+            os.environ.get("MONGODB_DATABASE", "writer_identifier"),
+        )
+    else:
+        raise StorageError("HANDWRITING_STORAGE_BACKEND must be either 'mongodb' or 'sqlite'.")
     try:
         model = recognizer()
     except ModelUnavailable:
@@ -220,7 +236,7 @@ def pdf_profile_warning(file: UploadFile, checks: dict[int, Check | str], writer
     return None
 
 
-def require_pdf_profile_saving(file: UploadFile, store: SampleStore, *, single_writer: bool = True):
+def require_pdf_profile_saving(file: UploadFile, store: Storage, *, single_writer: bool = True):
     if not file.filename.lower().endswith(".pdf"):
         return
     document = st.session_state.get("document")
@@ -275,12 +291,26 @@ def save_approved_upload(file: UploadFile, writer: Writer, pages: tuple[int, ...
              checks[number].analysis.languages, checks[number].analysis.style)
             for number in pages
         )
-        saved = store.save_confirmed_pages(samples, writer, file, single_writer=file.filename.lower().endswith(".pdf"))
+        saved = store.save_confirmed_pages(
+            samples,
+            writer,
+            file,
+            single_writer=file.filename.lower().endswith(".pdf"),
+            original_pdf=(
+                document.contents
+                if isinstance(document, PdfUpload)
+                and (document.page_count == 1 or st.session_state.get("single_pdf_writer"))
+                else None
+            ),
+        )
     except ValueError as error:
+        st.session_state.profile_save_error = str(error)
+    except StorageError as error:
+        LOGGER.exception("Unable to add the approved upload to a writer profile")
         st.session_state.profile_save_error = str(error)
     except (OSError, sqlite3.Error):
         LOGGER.exception("Unable to add the approved upload to a writer profile")
-        st.session_state.profile_save_error = "The upload could not be saved. Check the local data folder and retry."
+        st.session_state.profile_save_error = "The upload could not be saved. Check the database connection and retry."
     else:
         st.session_state.setdefault("saved_pages", {}).update(saved)
         if file.page_count > 1:
@@ -319,14 +349,23 @@ def save_writer(upload: Upload, analysis: Analysis, page_number: int, file: Uplo
                     samples.append((number, document.page(number), check.analysis.languages, check.analysis.style))
         saved = store.save_pages(sorted(samples, key=lambda sample: sample[0]), name,
                                  same_writer.id if same_writer else None, file,
-                                 single_writer=single_writer_pdf)
+                                 single_writer=single_writer_pdf,
+                                 original_pdf=(
+                                     document.contents
+                                     if isinstance(document, PdfUpload)
+                                     and (document.page_count == 1 or single_writer_pdf)
+                                     else None
+                                 ))
     except ConfirmWriter as error:
         st.session_state.confirm_writer = error.writer
     except (DuplicatePage, ValueError) as error:
         st.session_state.save_error = str(error)
+    except StorageError as error:
+        LOGGER.exception("Unable to save handwriting sample")
+        st.session_state.save_error = str(error)
     except (OSError, sqlite3.Error):
         LOGGER.exception("Unable to save handwriting sample")
-        st.session_state.save_error = "The page could not be saved. Check that the local data folder is writable and retry."
+        st.session_state.save_error = "The page could not be saved. Check the database connection and retry."
     else:
         st.session_state.setdefault("saved_pages", {}).update(saved)
         st.session_state.pop("confirm_writer", None)
@@ -337,9 +376,12 @@ def mark_current_page_handwritten(file: UploadFile, page_number: int):
     st.session_state.pop("output_examples_status", None)
     try:
         sample_store(DATA_DIR).mark_handwritten(file, (page_number,))
+    except StorageError as error:
+        LOGGER.exception("Unable to save the handwriting label")
+        st.session_state.output_examples_error = str(error)
     except (OSError, ValueError, sqlite3.Error):
         LOGGER.exception("Unable to save the handwriting label")
-        st.session_state.output_examples_error = "The page label could not be saved. Check the local data folder and retry."
+        st.session_state.output_examples_error = "The page label could not be saved. Check the database connection and retry."
     else:
         st.session_state.output_examples_status = "Marked this page as handwriting."
 
@@ -661,11 +703,11 @@ def format_pages(pages: tuple[int, ...]) -> str:
     return ", ".join(ranges)
 
 
-def show_uploaded_files(store: SampleStore, writer: Writer):
+def show_uploaded_files(store: Storage, writer: Writer):
     with st.expander("Saved uploads"):
         try:
             uploads = store.uploads_for_writer(writer.id, confirmed_only=True)
-        except (OSError, ValueError, sqlite3.Error):
+        except (OSError, ValueError, sqlite3.Error, StorageError):
             LOGGER.exception("Unable to load the writer's uploaded files")
             st.warning("The uploaded files list could not be loaded. Try checking the page again.")
             return
@@ -673,6 +715,21 @@ def show_uploaded_files(store: SampleStore, writer: Writer):
             st.text(upload.filename)
             if upload.page_count > 1:
                 st.caption(f"Saved pages {format_pages(upload.pages)} of {upload.page_count}")
+            if upload.file_hash:
+                try:
+                    original_pdf = store.original_pdf(upload.file_hash)
+                except (OSError, sqlite3.Error, StorageError):
+                    LOGGER.exception("Unable to load a saved original PDF")
+                    st.warning("A saved original PDF could not be loaded.")
+                else:
+                    if original_pdf:
+                        st.download_button(
+                            "Download original PDF",
+                            data=original_pdf,
+                            file_name=upload.filename,
+                            mime="application/pdf",
+                            key=f"download_pdf_{writer.id}_{upload.file_hash}",
+                        )
 
 
 def show_writer_name(name: str, index: int = 0):
@@ -680,10 +737,10 @@ def show_writer_name(name: str, index: int = 0):
         st.text(name)
 
 
-def show_profile_languages(writer: Writer, store: SampleStore):
+def show_profile_languages(writer: Writer, store: Storage):
     try:
         languages = store.languages_for_writer(writer.id)
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, ValueError, sqlite3.Error, StorageError):
         LOGGER.exception("Unable to load the writer profile's saved languages")
         st.warning("The saved profile languages could not be loaded.")
     else:
@@ -691,7 +748,7 @@ def show_profile_languages(writer: Writer, store: SampleStore):
             st.caption(f"Languages in profile: {', '.join(languages)}")
 
 
-def show_writer_result(page_number: int, match: PageMatch, store: SampleStore):
+def show_writer_result(page_number: int, match: PageMatch, store: Storage):
     if match.mixed_writers:
         st.markdown("### Handwriting is different within this page")
         st.warning("More than one writer may be present. Possible writers:")
@@ -776,6 +833,7 @@ def show_result(upload: Upload, file: UploadFile, check: Check, page_number: int
     with st.container(border=True, key="results"):
         st.subheader(f"Results for page {page_number}" if multiple else "Results", anchor=False)
         matching_failed = False
+        storage_error = None
         document_writer = None
         document_conflict = False
         document_match = PageMatch()
@@ -801,6 +859,10 @@ def show_result(upload: Upload, file: UploadFile, check: Check, page_number: int
                     document_checks, references, settings, output_hashes, same_writer_confirmed=same_writer_confirmed,
                 )
                 document_writer = document_match.writer
+        except StorageError as error:
+            LOGGER.exception("Unable to load or compare saved handwriting samples")
+            storage_error = str(error)
+            matching_failed = True
         except (OSError, ValueError, sqlite3.Error):
             LOGGER.exception("Unable to load or compare saved handwriting samples")
             matching_failed = True
@@ -867,7 +929,7 @@ def show_result(upload: Upload, file: UploadFile, check: Check, page_number: int
                 else:
                     st.info(result.writer_skip)
             if matching_failed:
-                st.error("Writer matching could not finish. Try checking the page again.")
+                st.error(storage_error or "Writer matching could not finish. Try checking the page again.")
                 return
             single_pdf_name = None
             different_pdf_writers = False

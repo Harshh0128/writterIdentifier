@@ -13,7 +13,29 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Open [Handwriting Check](http://127.0.0.1:8501) if the browser does not open automatically. The setup command downloads about 44 MB of CPU OCR weights to `data/models/indra-ocr`. After setup, the app analyzes uploads locally and can run offline. The project uses Indra OCR 1.2.0. [Source](https://github.com/datalab-to/indra) · [Model and license](https://huggingface.co/datalab-to/indra-ocr/tree/v1.2.0)
+Open [Handwriting Check](http://127.0.0.1:8501) if the browser does not open automatically. Configure `MONGODB_URI` as described below before launching the app. The setup command downloads about 44 MB of CPU OCR weights to `data/models/indra-ocr`. OCR runs locally; profile storage requires an Atlas connection. The project uses Indra OCR 1.2.0. [Source](https://github.com/datalab-to/indra) · [Model and license](https://huggingface.co/datalab-to/indra-ocr/tree/v1.2.0)
+
+## MongoDB Atlas persistence
+
+The app uses MongoDB by default. Create an Atlas database user with read/write access to the app database, and configure Atlas Network Access to allow your local machine and the deployed service. In Windows, add `MONGODB_URI` as a user environment variable using the connection string from Atlas, then restart VS Code. URL-encode special characters in the database username or password. Do not paste the URI into source code, commit it, or share it in chat. Set `MONGODB_DATABASE` if you want a database name other than `writer_identifier`.
+
+For Render, add `MONGODB_URI` (and optionally `MONGODB_DATABASE`) under the service's **Environment** settings. Keep the URI out of the start command and repository. Use a dedicated database user and only allow the service's outbound IP addresses when your hosting plan provides stable addresses.
+
+Writer profiles, page features, upload history, output labels, confirmed page images, and PDFs explicitly approved for a writer profile are stored in Atlas. File contents use GridFS. Original PDFs are saved only after the user confirms a handwriting sample; the app does not retain an upload merely because it was checked. OCR and ONNX model weights remain separate deployment files; Atlas stores writer profiles and samples, not those model binaries. The public app has no user login, so its writer profiles are shared among visitors. Keep the service private or add access control before collecting real people's handwriting.
+
+To migrate existing local SQLite profiles and sample images, first keep the current local `data/` folder and configure `MONGODB_URI`. Preview the transfer with:
+
+```powershell
+.\.venv\Scripts\python.exe -m handwriting.migrate_mongodb --data-dir data
+```
+
+After confirming the records and destination database, explicitly run:
+
+```powershell
+.\.venv\Scripts\python.exe -m handwriting.migrate_mongodb --data-dir data --apply
+```
+
+The migration is idempotent and skips records already present in Atlas. It copies profile metadata, references and output page images, upload history, handwriting labels, and any original PDFs referenced by the local database. Earlier app versions did not save original PDFs, so historical uploads from those versions cannot be recovered. Migration is never run automatically when the app starts. The SQLite backend can be selected with `HANDWRITING_STORAGE_BACKEND=sqlite` for local tests only; it is not the persistent deployment backend.
 
 ## Run the trained model demo
 
@@ -78,7 +100,7 @@ Choose **Marathi word transcription** in the demo to read labeled Marathi word c
 
 When separate sections of a page strongly match different saved writers, **Likely writers** shows a warning and lists the matching names. Use one person's handwriting per saved reference page.
 
-Use pages from people who agreed to contribute and verify each writer label before saving. The first run starts with an empty writer database. Original uploads stay in the running session. Confirmed samples are stored as PNG files in `data/samples`. The local `data/handwriting.sqlite3` database stores writer profiles, sample features, and upload history. Set `HANDWRITING_DATA_DIR` before model setup and launch if you want a different storage folder. The project ignores `data/` in Git.
+Use pages from people who agreed to contribute and verify each writer label before saving. New Atlas deployments start with an empty writer database until you run the explicit migration above. Confirmed PDFs and page samples persist across service restarts in Atlas. The local `data/` folder is still used for OCR models and is ignored by Git; set `HANDWRITING_DATA_DIR` before model setup and launch if you want a different local folder.
 
 ## How the check works
 
@@ -182,5 +204,6 @@ The deployed settings require 97% similarity and a lead of six percentage points
 ## Run the automated checks
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-test.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

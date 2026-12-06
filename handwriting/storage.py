@@ -8,7 +8,7 @@ import sqlite3
 import unicodedata
 from collections.abc import Callable, Iterable
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from functools import lru_cache
 from pathlib import Path
@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS uploaded_files (
     file_hash TEXT PRIMARY KEY,
     filename TEXT NOT NULL,
     page_count INTEGER NOT NULL CHECK (page_count > 0),
-    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    original_pdf_path TEXT
 );
 CREATE TABLE IF NOT EXISTS output_samples (
     file_hash TEXT PRIMARY KEY,
@@ -68,6 +69,7 @@ CREATE TABLE IF NOT EXISTS uploaded_pages (
 );
 """
 SAMPLE_NAME = re.compile(r"[0-9a-f]{32}\.(?:png|tmp)")
+ORIGINAL_PDF_NAME = re.compile(r"[0-9a-f]{32}\.(?:pdf|tmp)")
 LOGGER = logging.getLogger(__name__)
 
 
@@ -109,6 +111,7 @@ class WriterUpload:
     filename: str
     page_count: int
     pages: tuple[int, ...]
+    file_hash: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -116,8 +119,9 @@ class OutputReference:
     file_hash: str
     filename: str
     page_number: int
-    image_path: Path
+    image_path: Path | None
     text: str
+    image_bytes: bytes | None = field(default=None, compare=False, repr=False)
 
 
 class ConfirmWriter(ValueError):
@@ -148,10 +152,15 @@ class SampleStore:
         self.database = root / "handwriting.sqlite3"
         self.samples = root / "samples"
         self.output_samples = root / "output_samples"
+        self.original_pdfs = root / "original_pdfs"
         self.samples.mkdir(parents=True, exist_ok=True)
         self.output_samples.mkdir(parents=True, exist_ok=True)
+        self.original_pdfs.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.executescript(SCHEMA)
+            columns = {column[1] for column in db.execute("PRAGMA table_info(uploaded_files)")}
+            if "original_pdf_path" not in columns:
+                db.execute("ALTER TABLE uploaded_files ADD COLUMN original_pdf_path TEXT")
             db.execute("BEGIN IMMEDIATE")
             columns = db.execute("PRAGMA table_info(uploaded_pages)").fetchall()
             legacy_history = any(column[1] == "writer_id" and not column[5] for column in columns)
@@ -171,6 +180,14 @@ class SampleStore:
             referenced_outputs = {Path(row[0]).name for row in db.execute("SELECT image_path FROM output_samples")}
             for path in self.output_samples.iterdir():
                 if SAMPLE_NAME.fullmatch(path.name) and path.name not in referenced_outputs and path.is_file():
+                    path.unlink()
+            referenced_pdfs = {
+                Path(row[0]).name for row in db.execute(
+                    "SELECT original_pdf_path FROM uploaded_files WHERE original_pdf_path IS NOT NULL"
+                )
+            }
+            for path in self.original_pdfs.iterdir():
+                if ORIGINAL_PDF_NAME.fullmatch(path.name) and path.name not in referenced_pdfs and path.is_file():
                     path.unlink()
 
     def connect(self):
@@ -232,6 +249,16 @@ class SampleStore:
     def output_reference_hashes(self) -> set[str]:
         with closing(self.connect()) as db:
             return {row[0] for row in db.execute("SELECT file_hash FROM output_samples")}
+
+    def original_pdf(self, file_hash: str) -> bytes | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT original_pdf_path FROM uploaded_files WHERE file_hash = ?",
+                (file_hash,),
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return (self.original_pdfs / Path(row[0]).name).read_bytes()
 
     def handwritten_page_hashes(self) -> set[str]:
         with closing(self.connect()) as db:
@@ -354,7 +381,10 @@ class SampleStore:
         uploads: dict[str, tuple[str, int, list[int]]] = {}
         for file_hash, filename, page_count, page_number in rows:
             uploads.setdefault(file_hash, (filename, page_count, []))[2].append(page_number)
-        return [WriterUpload(filename, page_count, tuple(pages)) for filename, page_count, pages in uploads.values()]
+        return [
+            WriterUpload(filename, page_count, tuple(pages), file_hash)
+            for file_hash, (filename, page_count, pages) in uploads.items()
+        ]
 
     def refresh_references(self, analyze: Callable[[Upload], Analysis]):
         placeholders = ", ".join("?" for _ in PREVIOUS_MODEL_VERSIONS)
@@ -407,9 +437,13 @@ class SampleStore:
         source: UploadFile | None = None,
         page_number: int = 1,
         single_writer: bool = False,
+        original_pdf: bytes | None = None,
     ) -> SavedSample:
         pages = ((page_number, upload, language, style),)
-        return self.save_pages(pages, display_name, confirmed_id, source, single_writer=single_writer)[page_number]
+        return self.save_pages(
+            pages, display_name, confirmed_id, source,
+            single_writer=single_writer, original_pdf=original_pdf,
+        )[page_number]
 
     def save_confirmed_pages(
         self,
@@ -418,8 +452,12 @@ class SampleStore:
         source: UploadFile,
         *,
         single_writer: bool = False,
+        original_pdf: bytes | None = None,
     ) -> dict[int, SavedSample]:
-        return self.save_pages(pages, writer.name, writer.id, source, single_writer=single_writer)
+        return self.save_pages(
+            pages, writer.name, writer.id, source,
+            single_writer=single_writer, original_pdf=original_pdf,
+        )
 
     def save_pages(
         self,
@@ -429,9 +467,11 @@ class SampleStore:
         source: UploadFile | None,
         *,
         single_writer: bool = False,
+        original_pdf: bytes | None = None,
     ) -> dict[int, SavedSample]:
         name, key = normalize_name(display_name)
         files: list[tuple[str, Path, Path]] = []
+        pdf_files: list[tuple[Path, Path]] = []
         saved: dict[int, SavedSample] = {}
         try:
             with closing(self.connect()) as db, db:
@@ -498,6 +538,25 @@ class SampleStore:
                     self.write_upload_matches(db, source, {
                         number: {(sample.writer.id, MatchEvidence.CONFIRMED)} for number, sample in saved.items()
                     })
+                    if original_pdf is not None:
+                        existing_pdf = db.execute(
+                            "SELECT original_pdf_path FROM uploaded_files WHERE file_hash = ?",
+                            (source.file_hash,),
+                        ).fetchone()
+                        if existing_pdf is not None and existing_pdf[0] is None:
+                            pdf_name = f"{uuid4().hex}.pdf"
+                            staging = self.original_pdfs / f"{pdf_name[:-4]}.tmp"
+                            destination = self.original_pdfs / pdf_name
+                            pdf_files.append((staging, destination))
+                            with staging.open("xb") as handle:
+                                handle.write(original_pdf)
+                                handle.flush()
+                                os.fsync(handle.fileno())
+                            staging.replace(destination)
+                            db.execute(
+                                "UPDATE uploaded_files SET original_pdf_path = ? WHERE file_hash = ?",
+                                (f"original_pdfs/{destination.name}", source.file_hash),
+                            )
             return saved
         except BaseException:
             if files:
@@ -506,5 +565,14 @@ class SampleStore:
                     for sample_id, staging, destination in files:
                         staging.unlink(missing_ok=True)
                         if not db.execute("SELECT 1 FROM samples WHERE id = ?", (sample_id,)).fetchone():
+                            destination.unlink(missing_ok=True)
+            if pdf_files:
+                with suppress(OSError, sqlite3.Error), closing(self.connect()) as db:
+                    for staging, destination in pdf_files:
+                        staging.unlink(missing_ok=True)
+                        if not db.execute(
+                            "SELECT 1 FROM uploaded_files WHERE original_pdf_path = ?",
+                            (f"original_pdfs/{destination.name}",),
+                        ).fetchone():
                             destination.unlink(missing_ok=True)
             raise

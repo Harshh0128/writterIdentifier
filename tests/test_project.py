@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+os.environ["HANDWRITING_STORAGE_BACKEND"] = "sqlite"
+
+import mongomock
+from mongomock.gridfs import enable_gridfs_integration
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -16,6 +21,8 @@ from handwriting.config import DATASET_DIR, LEGACY_MODEL_VERSION, MAX_PAGE_SIDE,
 from handwriting.digits import DigitModelUnavailable
 from handwriting.evaluate import load_labels
 from handwriting.language_detection import LANGUAGES, IndraRecognizer, LanguageResult, Reading, detect_languages, installed
+from handwriting.migrate_mongodb import migration_preview
+from handwriting.mongo_storage import MongoSampleStore
 from handwriting.pipeline import PDF_WRITER_SKIP, Analysis, analyze, has_typeset_text
 from handwriting.preprocessing import Page, Region, Upload, UploadError, decode_upload, load_upload, page_fingerprint, pdf_page_hash, prepare_page
 from handwriting.storage import ConfirmWriter, DuplicatePage, MatchEvidence, SampleStore, UploadFile, UploadMatch, WriterUpload
@@ -725,6 +732,26 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(reopened.references())
         self.assertFalse(reopened.registered_writers())
 
+    def test_confirmed_original_pdf_is_saved_and_reopened(self):
+        source = UploadFile("whole-pdf", "notes.pdf", 1)
+        original_pdf = b"%PDF-1.4 confirmed upload"
+        upload = Upload(self.page.image, pdf_page_hash(source.file_hash, source.page_count, 1))
+        saved = self.store.save(
+            upload,
+            "Writer",
+            LanguageResult(),
+            style(0.15),
+            source=source,
+            original_pdf=original_pdf,
+        )
+
+        reopened = SampleStore(self.root)
+        self.assertEqual(reopened.original_pdf(source.file_hash), original_pdf)
+        self.assertEqual(
+            reopened.uploads_for_writer(saved.writer.id, confirmed_only=True)[0].file_hash,
+            source.file_hash,
+        )
+
     def test_confirmed_output_replaces_writer_attribution(self):
         source = UploadFile("whole-pdf", "numbered.pdf", 7)
         page = 7
@@ -884,6 +911,103 @@ class StorageTests(unittest.TestCase):
         self.store.record_upload(file, [], replace_file_matches=True)
         self.assertEqual(self.store.uploads_for_writer(saved.writer.id), [WriterUpload("notes.pdf", 2, (2,))])
         self.assertEqual(len(self.store.references()), 1)
+
+
+class MongoStorageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        enable_gridfs_integration()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.client = mongomock.MongoClient()
+        self.store = MongoSampleStore("mongodb://localhost", client=self.client)
+        self.page = upload_page(make_page(["First Mongo sample for saving", "More lines to compare"]))
+
+    def test_writer_sample_and_approved_pdf_persist_in_gridfs(self):
+        source = UploadFile("whole-pdf", "notes.pdf", 1)
+        upload = Upload(self.page.image, pdf_page_hash(source.file_hash, source.page_count, 1))
+        original_pdf = b"%PDF-1.4 confirmed upload"
+
+        saved = self.store.save(
+            upload,
+            "Mongo Writer",
+            LanguageResult(),
+            style(0.15),
+            source=source,
+            original_pdf=original_pdf,
+        )
+
+        self.assertEqual(self.store.original_pdf(source.file_hash), original_pdf)
+        self.assertEqual(
+            self.store.uploads_for_writer(saved.writer.id, confirmed_only=True)[0].file_hash,
+            source.file_hash,
+        )
+        reopened = MongoSampleStore("mongodb://localhost", client=self.client)
+        self.assertEqual(reopened.registered_writers(), [saved.writer])
+        self.assertEqual(len(reopened.references()), 1)
+        self.assertEqual(reopened.languages_for_writer(saved.writer.id), ())
+
+    def test_migration_copies_sqlite_metadata_and_images_idempotently(self):
+        sqlite_store = SampleStore(self.root)
+        source = UploadFile("migration-pdf", "local.pdf", 2)
+        upload = Upload(self.page.image, pdf_page_hash(source.file_hash, source.page_count, 1))
+        output_page = Upload(self.page.image, pdf_page_hash(source.file_hash, source.page_count, 2))
+        original_pdf = b"%PDF-1.4 local confirmed file"
+        saved = sqlite_store.save(
+            upload,
+            "Local Writer",
+            LanguageResult(),
+            style(0.15),
+            source=source,
+            original_pdf=original_pdf,
+        )
+        sqlite_store.save_output_reference(output_page, source, 2, "Generated output")
+
+        first = self.store.migrate_from_sqlite(self.root)
+        second = self.store.migrate_from_sqlite(self.root)
+        preview = migration_preview(self.root)
+
+        self.assertEqual(preview["original_pdfs"], 1)
+        self.assertEqual(first["writers_migrated"], 1)
+        self.assertEqual(first["writer_samples_migrated"], 1)
+        self.assertEqual(second["writers_skipped"], 1)
+        self.assertEqual(second["writer_samples_skipped"], 1)
+        self.assertEqual(first["output_samples_migrated"], 1)
+        self.assertEqual(second["output_samples_skipped"], 1)
+        self.assertEqual([writer.name for writer in self.store.registered_writers()], ["Local Writer"])
+        self.assertEqual(len(self.store.references()), 1)
+        self.assertEqual(self.store.output_reference_hashes(), {output_page.file_hash})
+        self.assertEqual(self.store.original_pdf(source.file_hash), original_pdf)
+        self.assertEqual(self.store.uploads_for_writer(saved.writer.id, confirmed_only=True)[0].file_hash,
+                         source.file_hash)
+
+    def test_output_sample_can_be_reclassified_as_handwriting(self):
+        source = UploadFile("mixed-file", "mixed.pdf", 2)
+        writer_page = Upload(self.page.image, pdf_page_hash(source.file_hash, 2, 1))
+        writer = self.store.save(
+            writer_page,
+            "Writer",
+            LanguageResult(),
+            style(0.15),
+            source=source,
+        ).writer
+        output_page = Upload(self.page.image, pdf_page_hash(source.file_hash, 2, 2))
+
+        self.assertTrue(self.store.save_output_reference(output_page, source, 2, "Printed output"))
+        output = self.store.output_references()[0]
+        self.assertEqual(output.file_hash, output_page.file_hash)
+        self.assertTrue(output.image_bytes)
+
+        self.store.mark_handwritten(source, (2,))
+
+        self.assertEqual(self.store.output_references(), [])
+        self.assertEqual(self.store.handwritten_page_hashes(), {output_page.file_hash})
+        self.assertEqual(self.store.uploads_for_writer(writer.id), [
+            WriterUpload("mixed.pdf", 2, (1,)),
+        ])
 
 
 class EvaluationTests(unittest.TestCase):
@@ -1194,6 +1318,10 @@ class AppFlowTests(unittest.TestCase):
             writer, = store.registered_writers()
             self.assertEqual(store.uploads_for_writer(writer.id, confirmed_only=True), [WriterUpload("bilingual.pdf", 2, (1, 2))])
             self.assertEqual(store.languages_for_writer(writer.id), ("English", "Marathi"))
+            saved_upload, = store.uploads_for_writer(writer.id, confirmed_only=True)
+            if saved_upload.file_hash is None:
+                self.fail("Saved upload is missing its file hash.")
+            self.assertEqual(store.original_pdf(saved_upload.file_hash), contents)
             self.assertTrue(any("Languages in profile: English, Marathi" in element.value for element in app.caption))
             self.assertEqual([item.value for item in app.text].count("Bilingual writer"), 1)
             self.assertFalse(any("Page 1: Bilingual writer" == item.value for item in app.text))
@@ -1346,6 +1474,10 @@ class AppFlowTests(unittest.TestCase):
                              [WriterUpload("two-writers.pdf", 2, (1,))])
             self.assertEqual(store.uploads_for_writer(profiles["Harsh Satpute"].id, confirmed_only=True),
                              [WriterUpload("two-writers.pdf", 2, (2,))])
+            saved_upload, = store.uploads_for_writer(profiles["Samarth"].id, confirmed_only=True)
+            if saved_upload.file_hash is None:
+                self.fail("Saved upload is missing its file hash.")
+            self.assertIsNone(store.original_pdf(saved_upload.file_hash))
 
     def test_writer_review_saves_a_skipped_page_after_confirmation(self):
         from streamlit.testing.v1 import AppTest

@@ -8,3 +8,5 @@ scipy==1.15.3
 indra-ocr==1.2.0
 onnxruntime==1.23.2
 huggingface-hub==0.36.0
+pymongo==4.13.2
+dnspython==2.9.2
