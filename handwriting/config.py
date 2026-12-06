@@ -4,7 +4,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
 DATA_DIR = Path(os.environ.get("HANDWRITING_DATA_DIR", ROOT / "data"))
 DATASET_DIR = Path(os.environ.get("HANDWRITING_DATASET_DIR", ROOT / "datasets"))
 MODEL_DIR = DATA_DIR / "models" / "indra-ocr"

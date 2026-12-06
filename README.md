@@ -17,9 +17,14 @@ Open [Handwriting Check](http://127.0.0.1:8501) if the browser does not open aut
 
 ## MongoDB Atlas persistence
 
-The app uses MongoDB by default. Create an Atlas database user with read/write access to the app database, and configure Atlas Network Access to allow your local machine and the deployed service. In Windows, add `MONGODB_URI` as a user environment variable using the connection string from Atlas, then restart VS Code. URL-encode special characters in the database username or password. Do not paste the URI into source code, commit it, or share it in chat. Set `MONGODB_DATABASE` if you want a database name other than `writer_identifier`.
+The app uses MongoDB by default. Create an Atlas database user with read/write access to the app database, and configure Atlas Network Access to allow your local machine and the deployed service. For local use, copy `.env.example` to `.env` and add your Atlas connection string to `MONGODB_URI`; the app loads this file automatically. `.env` is ignored by Git. URL-encode special characters in the database username or password. Never commit or share the URI. Set `MONGODB_DATABASE` if you want a database name other than `writer_identifier`.
 
-For Render, add `MONGODB_URI` (and optionally `MONGODB_DATABASE`) under the service's **Environment** settings. Keep the URI out of the start command and repository. Use a dedicated database user and only allow the service's outbound IP addresses when your hosting plan provides stable addresses.
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+For Render, set `MONGODB_URI` (and optionally `MONGODB_DATABASE`) under the service's **Environment** settings instead. Keep the URI out of the start command and repository. Use a dedicated database user and only allow the service's outbound IP addresses when your hosting plan provides stable addresses.
 
 Writer profiles, page features, upload history, output labels, confirmed page images, and PDFs explicitly approved for a writer profile are stored in Atlas. File contents use GridFS. Original PDFs are saved only after the user confirms a handwriting sample; the app does not retain an upload merely because it was checked. OCR and ONNX model weights remain separate deployment files; Atlas stores writer profiles and samples, not those model binaries. The public app has no user login, so its writer profiles are shared among visitors. Keep the service private or add access control before collecting real people's handwriting.
 
@@ -35,7 +40,7 @@ After confirming the records and destination database, explicitly run:
 .\.venv\Scripts\python.exe -m handwriting.migrate_mongodb --data-dir data --apply
 ```
 
-The migration is idempotent and skips records already present in Atlas. It copies profile metadata, references and output page images, upload history, handwriting labels, and any original PDFs referenced by the local database. Earlier app versions did not save original PDFs, so historical uploads from those versions cannot be recovered. Migration is never run automatically when the app starts. The SQLite backend can be selected with `HANDWRITING_STORAGE_BACKEND=sqlite` for local tests only; it is not the persistent deployment backend.
+The migration is safe to rerun: it skips records already present in Atlas and repairs sample/profile links when a matching writer profile already exists under a different ID. It copies profile metadata, references and output page images, upload history, handwriting labels, and any original PDFs referenced by the local database. Earlier app versions did not save original PDFs, so historical uploads from those versions cannot be recovered. Migration is never run automatically when the app starts. The SQLite backend can be selected with `HANDWRITING_STORAGE_BACKEND=sqlite` for local tests only; it is not the persistent deployment backend.
 
 ## Run the trained model demo
 

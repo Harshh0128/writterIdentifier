@@ -726,13 +726,27 @@ class MongoSampleStore:
             counts[f"{collection.name}_migrated"] += 1
             return True
 
+        writer_ids = {}
         for row in table_rows("writers"):
-            add(self.writers, {
-                "_id": row["id"],
-                "display_name": row["display_name"],
-                "name_key": row["name_key"],
-                "created_at": timestamp(row["created_at"]),
-            }, unique_key={"name_key": row["name_key"]})
+            writer = self.writers.find_one({"_id": row["id"]})
+            if writer is None:
+                writer = self.writers.find_one({"name_key": row["name_key"]})
+            if writer is None:
+                document = {
+                    "_id": row["id"],
+                    "display_name": row["display_name"],
+                    "name_key": row["name_key"],
+                    "created_at": timestamp(row["created_at"]),
+                }
+                add(self.writers, document, unique_key={"name_key": row["name_key"]})
+                writer = self.writers.find_one({"_id": row["id"]})
+                if writer is None:
+                    writer = self.writers.find_one({"name_key": row["name_key"]})
+            else:
+                counts["writers_skipped"] += 1
+            if writer is None:
+                raise StorageError(f"Could not migrate writer profile {row['display_name']!r}.")
+            writer_ids[row["id"]] = writer["_id"]
 
         for row in table_rows("uploaded_files"):
             if self.uploaded_files.find_one({"_id": row["file_hash"]}):
@@ -762,20 +776,29 @@ class MongoSampleStore:
                 raise
 
         for row in table_rows("samples"):
-            if self.samples.find_one({"_id": row["id"]}) or self.samples.find_one({"file_hash": row["file_hash"]}):
+            writer_id = writer_ids.get(row["writer_id"], row["writer_id"])
+            if not self.writers.find_one({"_id": writer_id}):
+                raise StorageError("A local sample refers to a missing writer profile.")
+            existing = self.samples.find_one({"_id": row["id"]}) or self.samples.find_one(
+                {"file_hash": row["file_hash"]}
+            )
+            if existing:
                 counts["writer_samples_skipped"] += 1
+                if not self.writers.find_one({"_id": existing.get("writer_id")}):
+                    self.samples.update_one({"_id": existing["_id"]}, {"$set": {"writer_id": writer_id}})
+                    counts["writer_samples_relinked"] += 1
                 continue
             image_path = data_dir / Path(row["image_path"])
             file_id = self._store_file(
                 image_path.read_bytes(),
                 image_path.name,
                 "image/png",
-                {"kind": "writer_sample", "file_hash": row["file_hash"], "writer_id": row["writer_id"]},
+                {"kind": "writer_sample", "file_hash": row["file_hash"], "writer_id": writer_id},
             )
             try:
                 add(self.samples, {
                     "_id": row["id"],
-                    "writer_id": row["writer_id"],
+                    "writer_id": writer_id,
                     "image_file_id": file_id,
                     "file_hash": row["file_hash"],
                     "languages_json": row["languages_json"],
@@ -788,13 +811,22 @@ class MongoSampleStore:
                 raise
 
         for row in table_rows("uploaded_pages"):
+            writer_id = writer_ids.get(row["writer_id"], row["writer_id"])
+            if not self.writers.find_one({"_id": writer_id}):
+                raise StorageError("A local upload page refers to a missing writer profile.")
             document = {
-                "_id": f"{row['file_hash']}:{row['page_number']}:{row['writer_id']}",
+                "_id": f"{row['file_hash']}:{row['page_number']}:{writer_id}",
                 "file_hash": row["file_hash"],
                 "page_number": row["page_number"],
-                "writer_id": row["writer_id"],
+                "writer_id": writer_id,
                 "evidence": row["evidence"],
             }
+            legacy_id = f"{row['file_hash']}:{row['page_number']}:{row['writer_id']}"
+            legacy = self.uploaded_pages.find_one({"_id": legacy_id})
+            if legacy_id != document["_id"] and legacy and not self.writers.find_one(
+                {"_id": legacy.get("writer_id")}
+            ):
+                self.uploaded_pages.delete_one({"_id": legacy_id})
             add(self.uploaded_pages, document)
 
         for row in table_rows("handwritten_pages"):

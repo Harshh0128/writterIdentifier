@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -983,6 +984,63 @@ class MongoStorageTests(unittest.TestCase):
         self.assertEqual(self.store.original_pdf(source.file_hash), original_pdf)
         self.assertEqual(self.store.uploads_for_writer(saved.writer.id, confirmed_only=True)[0].file_hash,
                          source.file_hash)
+
+    def test_migration_relinks_samples_when_writer_name_already_exists_in_mongodb(self):
+        sqlite_store = SampleStore(self.root)
+        source = UploadFile("same-name-migration", "local.pdf", 1)
+        upload = Upload(self.page.image, pdf_page_hash(source.file_hash, source.page_count, 1))
+        sqlite_store.save(upload, "Local Writer", LanguageResult(), style(0.15), source=source)
+
+        with closing(sqlite_store.connect()) as db:
+            db.row_factory = sqlite3.Row
+            writer = db.execute("SELECT * FROM writers").fetchone()
+            sample = db.execute("SELECT * FROM samples").fetchone()
+            page = db.execute("SELECT * FROM uploaded_pages").fetchone()
+            local_writer_id = writer["id"]
+            atlas_writer_id = "atlas-writer-id"
+            self.store.writers.insert_one({
+                "_id": atlas_writer_id,
+                "display_name": writer["display_name"],
+                "name_key": writer["name_key"],
+                "created_at": writer["created_at"],
+            })
+            image_path = self.root / sample["image_path"]
+            image_file_id = self.store._store_file(
+                image_path.read_bytes(),
+                image_path.name,
+                "image/png",
+                {"kind": "writer_sample", "file_hash": sample["file_hash"], "writer_id": local_writer_id},
+            )
+            self.store.samples.insert_one({
+                "_id": sample["id"],
+                "writer_id": local_writer_id,
+                "image_file_id": image_file_id,
+                "file_hash": sample["file_hash"],
+                "languages_json": sample["languages_json"],
+                "features_json": sample["features_json"],
+                "model_version": sample["model_version"],
+                "created_at": sample["created_at"],
+            })
+            legacy_page_id = f"{page['file_hash']}:{page['page_number']}:{local_writer_id}"
+            self.store.uploaded_pages.insert_one({
+                "_id": legacy_page_id,
+                "file_hash": page["file_hash"],
+                "page_number": page["page_number"],
+                "writer_id": local_writer_id,
+                "evidence": page["evidence"],
+            })
+
+        result = self.store.migrate_from_sqlite(self.root)
+
+        migrated_sample = self.store.samples.find_one({"_id": sample["id"]})
+        self.assertEqual(migrated_sample["writer_id"], atlas_writer_id)
+        self.assertEqual(result["writer_samples_relinked"], 1)
+        references = self.store.references()
+        self.assertEqual(len(references), 1)
+        self.assertEqual(references[0].writer_id, atlas_writer_id)
+        self.assertIsNone(self.store.uploaded_pages.find_one({"_id": legacy_page_id}))
+        remapped_page_id = f"{page['file_hash']}:{page['page_number']}:{atlas_writer_id}"
+        self.assertIsNotNone(self.store.uploaded_pages.find_one({"_id": remapped_page_id}))
 
     def test_output_sample_can_be_reclassified_as_handwriting(self):
         source = UploadFile("mixed-file", "mixed.pdf", 2)
