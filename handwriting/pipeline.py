@@ -135,13 +135,10 @@ def analyze(upload: Upload, recognizer: Recognizer | None) -> Analysis:
     lexicons = (getattr(recognizer, "marathi_words", frozenset()), getattr(recognizer, "hindi_words", frozenset()))
     languages = detect_languages(readings, *lexicons)
     handwriting_scores = getattr(recognizer, "handwriting_scores", None)
-    unavailable_models = []
-
     def load_optional_model(load: Callable[[], T]) -> T | None:
         try:
             return load()
         except DigitModelUnavailable as error:
-            unavailable_models.append((error.model_name, error.reason))
             LOGGER.warning("%s", error)
             return None
 
@@ -211,15 +208,7 @@ def analyze(upload: Upload, recognizer: Recognizer | None) -> Analysis:
     review = reference_review_regions(number_page, number_readings, lexicons) if (
         writer_skip and not printed_output and not retry and not number_page.retry
     ) else ()
-    model_notice = None
-    if unavailable_models:
-        details = ", ".join(f"{name} ({reason})" for name, reason in sorted(set(unavailable_models)))
-        model_notice = (
-            f"Optional model(s) could not be loaded: {details}. "
-            "Digit or character verification was skipped; "
-            "OCR and handwriting-style checks still ran."
-        )
     return Analysis(languages, style, retry, regions, text, writer_skip, handwritten_text,
                     has_handwritten_numbers=len(digits) >= (1 if has_prose else 2),
                     numeric_fraction=numeric_character_share(number_readings, digits), printed_output=printed_output,
-                    reference_review_regions=review, model_notice=model_notice)
+                    reference_review_regions=review)

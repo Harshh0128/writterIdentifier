@@ -369,9 +369,8 @@ class LanguageTests(unittest.TestCase):
             check = check_page(upload)
 
         result = check.analysis
-        self.assertIn("Optional model(s) could not be loaded", check.language_notice)
-        self.assertIn("mnist-digits.onnx", result.model_notice)
-        self.assertIn("english-characters.onnx", result.model_notice)
+        self.assertIsNone(check.language_notice)
+        self.assertIsNone(result.model_notice)
         self.assertEqual(result.text, "handwriting")
 
     @unittest.skipUnless(installed(), "Download the OCR models to run the model integration check.")

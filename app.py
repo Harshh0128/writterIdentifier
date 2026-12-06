@@ -106,8 +106,6 @@ def check_page(upload: Upload) -> Check:
     except ModelUnavailable as error:
         model, notice = None, str(error)
     result = analyze(upload, model)
-    notices = [notice, result.model_notice]
-    notice = "\n".join(message for message in notices if message) or None
     return Check(result, notice, upload.file_hash, page_fingerprint(upload.image))
 
 
