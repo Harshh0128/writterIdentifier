@@ -1,0 +1,193 @@
+.stApp {
+    background: #f3f5fa;
+    color: #182642;
+}
+
+header[data-testid="stHeader"] {
+    background: #f3f5fa;
+}
+
+.stAppDeployButton {
+    display: none;
+}
+
+.stMainBlockContainer {
+    max-width: 72rem;
+    padding: 4rem clamp(1rem, 4vw, 3rem) 3rem;
+}
+
+.st-key-page_header {
+    padding: 0 0 1.25rem;
+    border-bottom: 1px solid #dbe3f1;
+}
+
+.st-key-page_header h1 {
+    padding: 0;
+    color: #182642;
+    font-size: clamp(2rem, 5vw, 3.15rem);
+    font-weight: 750;
+    line-height: 1.08;
+    letter-spacing: -0.045em;
+}
+
+.st-key-page_header p {
+    max-width: 44rem;
+    margin: 0;
+    color: #465979;
+    font-size: clamp(0.91rem, 1.65vw, 1.02rem);
+}
+
+.language-labels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.42rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.language-labels li {
+    padding: 0.27rem 0.68rem;
+    border: 1px solid #cbd7f7;
+    border-radius: 1.25rem;
+    background: #edf2fd;
+    color: #213f9a;
+    font-size: 0.87rem;
+    font-weight: 600;
+}
+
+.language-share {
+    margin-top: 0.55rem;
+}
+
+.language-share-bar {
+    display: flex;
+    height: 0.38rem;
+    overflow: hidden;
+    border-radius: 999px;
+    background: #e5eaf3;
+}
+
+.language-share-segment {
+    height: 100%;
+}
+
+.language-share-labels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem 0.8rem;
+    margin: 0.4rem 0 0;
+    padding: 0;
+    color: #465979;
+    font-size: 0.75rem;
+    list-style: none;
+}
+
+.language-share-labels li {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+}
+
+.language-share-labels strong {
+    color: #182642;
+}
+
+.language-share-dot {
+    width: 0.48rem;
+    height: 0.48rem;
+    border-radius: 50%;
+}
+
+.share-english { background: #3154c5; }
+.share-marathi { background: #d8872f; }
+.share-hindi { background: #7055c7; }
+.share-bengali { background: #21856b; }
+
+.st-key-page_workspace,
+.st-key-results {
+    scroll-margin-top: 3.5rem;
+}
+
+:is(.st-key-upload_panel, .st-key-results) {
+    min-width: 0;
+    padding: clamp(1rem, 2vw, 1.45rem);
+    border: 1px solid #dbe3f1;
+    border-radius: 1rem;
+    background: #fff;
+    box-shadow: 0 2px 8px #21386a0d;
+}
+
+.st-key-page_workspace [data-testid="stColumn"],
+.st-key-results [data-testid="stColumn"] {
+    min-width: 0;
+}
+
+.st-key-upload_panel [data-testid="stFileUploader"] label p,
+.st-key-results h2,
+.st-key-results h3 {
+    margin: 0;
+    padding: 0;
+    color: #182642;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+}
+
+.st-key-upload_panel [data-testid="stFileUploader"] label p {
+    font-size: 1.13rem;
+}
+
+.st-key-upload_panel [data-testid="stFileUploaderDropzone"] {
+    min-height: 6.7rem;
+    border: 1px dashed #879dcc;
+    border-radius: 0.75rem;
+    background: #f3f6fd;
+}
+
+.st-key-upload_panel [data-testid="stFileUploaderDropzone"]:focus-within {
+    border-color: #2e50c6;
+}
+
+.st-key-results h2 {
+    font-size: 1.4rem;
+}
+
+.st-key-results h3 {
+    font-size: 1.05rem;
+}
+
+:is(.st-key-language_result, .st-key-writer_result) {
+    padding: 1rem;
+    border: 1px solid #e2e8f3;
+    border-radius: 0.75rem;
+    background: #f9faff;
+}
+
+.st-key-writer_result [data-testid="stText"] {
+    font-family: inherit;
+    font-size: 1.13rem;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.stApp :is(button, input):focus-visible {
+    outline: 3px solid #2e50c6;
+    outline-offset: 2px;
+}
+
+@media (max-width: 42rem) {
+    .stMainBlockContainer {
+        padding: 3.5rem 1rem 2rem;
+    }
+
+    :is(.st-key-page_workspace, .st-key-results) [data-testid="stHorizontalBlock"] {
+        flex-direction: column;
+        gap: 0.85rem;
+    }
+
+    :is(.st-key-page_workspace, .st-key-results) [data-testid="stColumn"] {
+        width: 100%;
+        flex: 1 1 auto;
+    }
+}

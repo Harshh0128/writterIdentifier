@@ -1,0 +1,19 @@
+/.venv/
+/data/
+/datasets/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local credentials and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+**/secrets.toml
+credentials.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
