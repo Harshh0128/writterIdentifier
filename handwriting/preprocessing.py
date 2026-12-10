@@ -15,7 +15,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from PIL import Image, ImageOps
 
-from .config import MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_SIDE, MAX_UPLOAD_BYTES
+from .config import MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_SIDE, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_COMPRESSION_BYTES
 
 Box = tuple[int, int, int, int]
 FORMATS = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".pdf": "PDF"}
@@ -33,6 +33,7 @@ class Upload:
     file_hash: str
     is_pdf: bool = False
     pdf_ink: Image.Image | None = None
+    compressed_contents: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -40,12 +41,13 @@ class PdfUpload:
     contents: bytes
     file_hash: str
     page_count: int
+    compressed_contents: bytes | None = None
 
     def page(self, number: int) -> Upload:
         if type(number) is not int or not 1 <= number <= self.page_count:
             raise UploadError(f"Choose a PDF page from 1 to {self.page_count}.")
         try:
-            with PDF_LOCK, closing(pdfium.PdfDocument(self.contents)) as document:
+            with PDF_LOCK, closing(pdfium.PdfDocument(self.compressed_contents or self.contents)) as document:
                 with closing(document[number - 1]) as page:
                     width, height = page.get_size()
                     if not all(math.isfinite(size) and size >= 1 for size in (width, height)):
@@ -113,12 +115,86 @@ def same_page(first: bytes, second: bytes) -> bool:
     return float(similarity.max()) >= 0.985
 
 
+def compress_pdf_page_images(page: pdfium.PdfPage, max_side: int, quality: int) -> bool:
+    changed = False
+    for obj in page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE], max_depth=1):
+        stream_size = pdfium_c.FPDFImageObj_GetImageDataRaw(obj, None, 0)
+        if stream_size < 4096 or pdfium_c.FPDFPageObj_HasTransparency(obj):
+            continue
+        width, height = obj.get_size()
+        if not width or not height or width * height > MAX_IMAGE_PIXELS:
+            continue
+
+        # Render the image in its own orientation at a bounded size, including any mask.
+        scale = min(1, max_side / max(width, height))
+        matrix = obj.get_matrix()
+        obj.set_matrix(pdfium.PdfMatrix(max(1, round(width * scale)), 0, 0, max(1, round(height * scale)), 0, 0))
+        try:
+            with closing(obj.get_bitmap(render=True)) as bitmap:
+                pixels = bitmap.to_pil()
+                if pixels.getchannel("A").getextrema()[0] != 255:
+                    continue
+                buffer = BytesIO()
+                pixels.convert("RGB").save(buffer, "JPEG", quality=quality, optimize=True)
+        finally:
+            obj.set_matrix(matrix)
+        if buffer.tell() < stream_size:
+            buffer.seek(0)
+            obj.load_jpeg(buffer, pages=[page], inline=True)
+            changed = True
+    if changed:
+        page.gen_content()
+    return changed
+
+
+def compress_pdf(contents: bytes, page_count: int) -> bytes | None:
+    smallest = contents
+    # Try a lossless rewrite first. Re-encode scans only if the document still exceeds the target.
+    for max_side, quality in ((0, 0), (MAX_PAGE_SIDE, 88), (1650, 78), (1350, 72)):
+        try:
+            with PDF_LOCK, closing(pdfium.PdfDocument(contents)) as document:
+                if max_side:
+                    changed = False
+                    for page_number in range(page_count):
+                        with closing(document[page_number]) as page:
+                            changed |= compress_pdf_page_images(page, max_side, quality)
+                    if not changed:
+                        continue
+                with BytesIO() as buffer:
+                    document.save(buffer)
+                    if buffer.tell() >= len(smallest):
+                        continue
+                    candidate = buffer.getvalue()
+                with closing(pdfium.PdfDocument(candidate)) as compressed:
+                    if len(compressed) != page_count:
+                        continue
+        except pdfium.PdfiumError:
+            continue
+        smallest = candidate
+        if len(smallest) <= UPLOAD_COMPRESSION_BYTES:
+            break
+    return smallest if smallest is not contents else None
+
+
+def encode_compact_image(image: Image.Image, image_format: str) -> bytes:
+    for max_side in (MAX_PAGE_SIDE, 1800):
+        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        with BytesIO() as buffer:
+            image.save(buffer, image_format, optimize=True, quality=90)
+            encoded = buffer.getvalue()
+        if len(encoded) <= UPLOAD_COMPRESSION_BYTES:
+            break
+    return encoded
+
+
 def load_upload(name: str, contents: bytes) -> Upload | PdfUpload:
     if len(contents) > MAX_UPLOAD_BYTES:
-        raise UploadError("This file is over 10 MB. Upload a smaller file.")
+        raise UploadError(f"This file is over {MAX_UPLOAD_MB} MB. Upload a smaller file.")
     expected = FORMATS.get(Path(name).suffix.lower())
     if expected is None:
         raise UploadError("Upload a JPG, JPEG, PNG, or PDF.")
+    oversized = len(contents) > UPLOAD_COMPRESSION_BYTES
+    compressed_contents = None
     try:
         if expected == "PDF":
             if b"%PDF-" not in contents[:1024]:
@@ -127,7 +203,9 @@ def load_upload(name: str, contents: bytes) -> Upload | PdfUpload:
                 page_count = len(document)
             if page_count == 0:
                 raise UploadError("This PDF contains no pages. Upload a PDF with handwriting.")
-            return PdfUpload(contents, hashlib.sha256(contents).hexdigest(), page_count)
+            if oversized:
+                compressed_contents = compress_pdf(contents, page_count)
+            return PdfUpload(contents, hashlib.sha256(contents).hexdigest(), page_count, compressed_contents)
         with Image.open(BytesIO(contents), formats=[expected]) as source:
             width, height = source.size
             if max(width, height) > MAX_IMAGE_SIDE or width * height > MAX_IMAGE_PIXELS:
@@ -142,6 +220,12 @@ def load_upload(name: str, contents: bytes) -> Upload | PdfUpload:
                 image.paste(rgba, mask=rgba.getchannel("A"))
             else:
                 image = oriented.convert("RGB")
+        if oversized:
+            encoded = encode_compact_image(image, expected)
+            if len(encoded) < len(contents):
+                compressed_contents = encoded
+                with Image.open(BytesIO(encoded)) as compressed:
+                    image = compressed.convert("RGB")
     except UploadError:
         raise
     except Image.DecompressionBombError as error:
@@ -151,7 +235,7 @@ def load_upload(name: str, contents: bytes) -> Upload | PdfUpload:
             "This file could not be read. Upload a clear JPG, PNG, or an unlocked PDF."
         ) from error
     image.info.clear()
-    return Upload(image, hashlib.sha256(contents).hexdigest())
+    return Upload(image, hashlib.sha256(contents).hexdigest(), compressed_contents=compressed_contents)
 
 
 def decode_upload(name: str, contents: bytes, page_number: int | None = None) -> Upload:

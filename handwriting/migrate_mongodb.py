@@ -1,4 +1,4 @@
-"""Preview or explicitly migrate the local SQLite store to MongoDB Atlas."""
+"""Preview or explicitly migrate the local SQLite store to MongoDB."""
 
 import argparse
 import os
@@ -38,7 +38,7 @@ def migration_preview(data_dir: Path) -> dict[str, int]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Local SQLite and sample-image directory")
-    parser.add_argument("--apply", action="store_true", help="Upload the previewed data to MongoDB Atlas")
+    parser.add_argument("--apply", action="store_true", help="Migrate the previewed data to MongoDB")
     args = parser.parse_args()
 
     counts = migration_preview(args.data_dir)
@@ -47,7 +47,7 @@ def main():
         print(f"  {collection}: {count}")
     print("Original PDFs are included only when the local database references a saved file.")
     if not args.apply:
-        print("Dry run only. Add --apply to upload these records and sample images to Atlas.")
+        print("Dry run only. Add --apply to migrate these records and sample images to MongoDB.")
         return
 
     uri = os.environ.get("MONGODB_URI")

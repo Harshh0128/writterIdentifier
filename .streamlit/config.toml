@@ -1,6 +1,7 @@
 [server]
 address = "127.0.0.1"
-maxUploadSize = 10
+# Allow room for multipart headers above the widget's 100 MB file limit.
+maxUploadSize = 101
 
 [browser]
 gatherUsageStats = false

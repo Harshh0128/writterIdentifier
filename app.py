@@ -9,11 +9,14 @@ from pathlib import Path
 
 import streamlit as st
 
-from handwriting.config import DATA_DIR, MAX_UPLOAD_MB, MODEL_VERSION, MatchSettings, load_match_settings
+from handwriting.config import (
+    DATA_DIR, MAX_UPLOAD_MB, MODEL_VERSION, UPLOAD_COMPRESSION_BYTES, UPLOAD_COMPRESSION_MB,
+    MatchSettings, load_match_settings,
+)
 from handwriting.language_detection import LANGUAGES, SCRIPTS, IndraRecognizer, ModelUnavailable
 from handwriting.mongo_storage import MongoSampleStore, StorageError
 from handwriting.pipeline import Analysis, analyze
-from handwriting.preprocessing import PdfUpload, Upload, UploadError, load_upload, page_fingerprint, pdf_page_hash
+from handwriting.preprocessing import FORMATS, PdfUpload, Upload, UploadError, load_upload, page_fingerprint, pdf_page_hash
 from handwriting.storage import ConfirmWriter, DuplicatePage, MatchEvidence, SampleStore, UploadFile, UploadMatch, Writer
 from handwriting.writer_matching import (
     Candidate, Reference, choose_writer, combine_page_styles, decide_writer, find_mixed_writers, find_saved_page,
@@ -23,6 +26,7 @@ from handwriting.writer_matching import (
 LOGGER = logging.getLogger(__name__)
 Storage = SampleStore | MongoSampleStore
 STYLESHEET = Path(__file__).with_name("styles.css")
+UPLOAD_TYPES = [extension.removeprefix(".") for extension in FORMATS]
 PAGE_PICKER_LIMIT = 24
 PRINT_OUTPUT_LABEL = "Output"
 NUMERIC_PAGE_LABEL = "This page contains handwritten numbers."
@@ -122,7 +126,7 @@ def clear_writer_form():
 def change_upload():
     clear_writer_form()
     for key in (
-        "document_id", "document", "upload_error", "checking", "pdf_page", "pdf_page_picker",
+        "document_id", "document", "upload_error", "checking", "check_scope", "pdf_page", "pdf_page_picker",
         "preview_page", "preview", "preview_error", "checked_pages", "saved_pages", "single_pdf_writer",
         "output_examples_status", "output_examples_error",
     ):
@@ -176,6 +180,33 @@ def preview_page(document: Upload | PdfUpload, page_number: int) -> Upload | Non
         except UploadError as error:
             st.session_state.preview_error = str(error)
     return st.session_state.get("preview")
+
+
+def load_panel_upload(name: str, contents: bytes) -> Upload | PdfUpload:
+    if len(contents) > UPLOAD_COMPRESSION_BYTES:
+        with st.spinner("Compressing your upload…", show_time=True):
+            return load_upload(name, contents)
+    return load_upload(name, contents)
+
+
+def show_upload_compression(name: str, original_size: int, compressed: bytes | None):
+    if original_size <= UPLOAD_COMPRESSION_BYTES:
+        return
+    original_mb = original_size / (1024 * 1024)
+    if compressed is None:
+        st.caption(f"Ready to check at the original size of {original_mb:.1f} MB.")
+        return
+
+    compressed_mb = len(compressed) / (1024 * 1024)
+    st.success(f"Compressed from {original_mb:.1f} MB to {compressed_mb:.2f} MB.")
+    filename = Path(name)
+    st.download_button(
+        "Download compressed file",
+        data=compressed,
+        file_name=f"{filename.stem}-compressed{filename.suffix}",
+        key="download_compressed_upload",
+        on_click="ignore",
+    )
 
 
 def run_checks(
@@ -826,7 +857,8 @@ def show_page_writer_assignments(assignments: list[tuple[int, tuple[str, ...]]],
 
 
 def show_result(upload: Upload, file: UploadFile, check: Check, page_number: int, multiple: bool,
-                document_checks: dict[int, Check | str] | None = None, same_writer_confirmed: bool = False):
+                document_checks: dict[int, Check | str] | None = None, *, show_pdf_summary: bool = False,
+                same_writer_confirmed: bool = False):
     document_pending = same_writer_confirmed and document_checks is None
     with st.container(border=True, key="results"):
         st.subheader(f"Results for page {page_number}" if multiple else "Results", anchor=False)
@@ -941,28 +973,31 @@ def show_result(upload: Upload, file: UploadFile, check: Check, page_number: int
                     if name != PRINT_OUTPUT_LABEL
                 }
                 different_pdf_writers = len(names) > 1
-                handwriting = [page_names for _, page_names in assignments if page_names != (PRINT_OUTPUT_LABEL,)]
-                if all_read and len(names) == 1 and all(handwriting) and not pdf_warning:
-                    single_pdf_name = next(iter(names))
-                if assignments:
+                if show_pdf_summary and assignments:
+                    handwriting = [page_names for _, page_names in assignments if page_names != (PRINT_OUTPUT_LABEL,)]
+                    if all_read and len(names) == 1 and all(handwriting) and not pdf_warning:
+                        single_pdf_name = next(iter(names))
                     number_pages = {page for page, checked in checked_pages.items() if not isinstance(checked, str)
                                     and checked.analysis.predominantly_numeric and not is_print_output(checked, output_hashes)}
                     show_page_writer_assignments(assignments, number_pages, single_writer=single_pdf_name is not None)
             if pdf_warning or different_pdf_writers:
-                st.warning(pdf_warning or pdf_profile_warning(file, checked_pages, different_pdf_writers))
-                if match.evidence == MatchEvidence.CONFIRMED and not different_pdf_writers:
+                confirmed_page = match.evidence == MatchEvidence.CONFIRMED
+                if ((confirmed_page and not different_pdf_writers)
+                        or (not show_pdf_summary and (match.suggested_writer or match.mixed_writers))):
                     show_writer_result(page_number, match, store)
-                elif (not output_page and not match.mixed_writers and eligible_reference(check, output_hashes)
-                      and all(number in checked_pages and not isinstance(checked_pages[number], str)
-                              for number in range(1, file.page_count + 1))):
+                st.warning(pdf_warning or pdf_profile_warning(file, checked_pages, different_pdf_writers))
+                if ((not confirmed_page or different_pdf_writers) and not output_page and not match.mixed_writers
+                        and eligible_reference(check, output_hashes)
+                        and all(number in checked_pages and not isinstance(checked_pages[number], str)
+                                for number in range(1, file.page_count + 1))):
                     with st.expander("Save this page to a writer profile"):
                         writer_form(upload, result, page_number, file, writers, identified=False)
                 return
+            visible_pdf_match = document_match if show_pdf_summary else PageMatch()
             if output_page:
                 output_writer_name = single_pdf_name
-                if output_writer_name is None and multiple:
-                    document_writer_match = document_match.suggested_writer
-                    output_writer_name = document_writer_match.name if document_writer_match else None
+                if output_writer_name is None and visible_pdf_match.suggested_writer:
+                    output_writer_name = visible_pdf_match.suggested_writer.name
                 if output_writer_name:
                     st.markdown("### Writer for handwritten pages")
                     show_writer_name(output_writer_name)
@@ -971,21 +1006,21 @@ def show_result(upload: Upload, file: UploadFile, check: Check, page_number: int
                               args=(file, page_number))
                 return
             if (result.retry and match.writer is None and not result.has_handwritten_numbers
-                    and (not result.style or (document_writer is None and not document_pending))):
+                    and (not result.style or (visible_pdf_match.writer is None and not document_pending))):
                 if single_pdf_name:
                     st.markdown("### Writer for handwritten pages")
                     show_writer_name(single_pdf_name)
                 st.warning(result.retry)
                 return
-            if match.mixed_writers and not document_match.confirmed_pdf:
+            if match.mixed_writers and not visible_pdf_match.confirmed_pdf:
                 show_writer_result(page_number, match, store)
                 return
-            entire_pdf = bool(document_checks and document_match.suggested_writer)
+            entire_pdf = bool(document_checks and visible_pdf_match.suggested_writer)
             scoped_checks = document_checks if entire_pdf else {page_number: check}
-            displayed_match = document_match if entire_pdf else match
-            if document_checks and references and not document_match.suggested_writer:
+            displayed_match = visible_pdf_match if entire_pdf else match
+            if show_pdf_summary and document_checks and references and not visible_pdf_match.suggested_writer:
                 st.warning("No confident writer match across this PDF.")
-            if result.writer_skip and not match.writer and not document_match.confirmed_pdf:
+            if result.writer_skip and not match.writer and not visible_pdf_match.confirmed_pdf:
                 regions = result.reference_review_regions
                 if regions:
                     suggested = match.suggested_writer
@@ -1034,7 +1069,7 @@ def main():
                 supported_languages=True)
 
     if st.session_state.get("page_check_version") != PAGE_CHECK_VERSION:
-        for key in ("checked_pages", "saved_pages", "preview", "preview_page", "preview_error", "checking"):
+        for key in ("checked_pages", "saved_pages", "preview", "preview_page", "preview_error", "checking", "check_scope"):
             st.session_state.pop(key, None)
         st.session_state.page_check_version = PAGE_CHECK_VERSION
 
@@ -1042,31 +1077,34 @@ def main():
     with st.container(key="page_workspace"), st.container(border=True, key="upload_panel"):
         file = st.file_uploader(
             "Upload a handwritten page or PDF",
-            type=["jpg", "jpeg", "png", "pdf"],
+            type=UPLOAD_TYPES,
             max_upload_size=MAX_UPLOAD_MB,
             disabled=bool(checking),
             key="page_file",
             on_change=change_upload,
         )
+        st.caption(f"Files over {UPLOAD_COMPRESSION_MB} MB compress automatically.")
         if file is not None:
             previous = st.session_state.get("document")
             changed = file.file_id != st.session_state.get("document_id")
             # Streamlit can keep an upload from an older copy of the Python module.
             stale = previous is not None and not isinstance(previous, (Upload, PdfUpload))
-            missing_document = previous is None
+            missing_document = previous is None and "upload_error" not in st.session_state
             if changed:
                 change_upload()
                 checking = None
                 st.session_state.document_id = file.file_id
             if changed or stale or missing_document:
                 try:
-                    st.session_state.document = load_upload(file.name, file.getvalue())
+                    st.session_state.document = load_panel_upload(file.name, file.getvalue())
                 except UploadError as error:
                     st.session_state.pop("document", None)
                     st.session_state.upload_error = str(error)
         document = st.session_state.get("document") if file is not None else None
         if st.session_state.get("upload_error"):
             st.error(st.session_state.upload_error)
+        if document is not None:
+            show_upload_compression(file.name, len(file.getvalue()), document.compressed_contents)
         multiple = isinstance(document, PdfUpload) and document.page_count > 1
         single_pdf_writer = False
         page_number = 1
@@ -1124,6 +1162,7 @@ def main():
                         run_checks(document, page_number, upload, all_pages=False)
             finally:
                 st.session_state.pop("checking", None)
+            st.session_state.check_scope = checking
             st.rerun()
 
     checked = st.session_state.get("checked_pages", {})
@@ -1135,6 +1174,7 @@ def main():
         all_pages_checked = multiple and all(number in checked for number in range(1, document.page_count + 1))
         document_checks = checked if all_pages_checked else None
         show_result(upload, file_details, check, page_number, multiple, document_checks,
+                    show_pdf_summary=multiple and st.session_state.get("check_scope") == "all",
                     same_writer_confirmed=single_pdf_writer)
 
 

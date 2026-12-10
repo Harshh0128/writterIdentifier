@@ -4,6 +4,15 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/.mypy_cache/
+/.ruff_cache/
+/.coverage*
+/htmlcov/
+/build/
+/dist/
+*.log
+*.tmp
+*.temp
 
 # Local credentials and secrets
 .env
@@ -17,3 +26,12 @@ service-account*.json
 *.key
 *.p12
 *.pfx
+
+# Local database backups and migration dumps
+/database-backups/
+/migration-backups/
+/mongo-dumps/
+*.bson
+*.bson.gz
+*.archive
+*.archive.gz

@@ -16,9 +16,13 @@ os.environ["HANDWRITING_STORAGE_BACKEND"] = "sqlite"
 import mongomock
 from mongomock.gridfs import enable_gridfs_integration
 import numpy as np
+import pypdfium2 as pdfium
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from handwriting.config import DATASET_DIR, LEGACY_MODEL_VERSION, MAX_PAGE_SIDE, MAX_UPLOAD_BYTES, MODEL_VERSION, MatchSettings
+from handwriting.config import (
+    DATASET_DIR, LEGACY_MODEL_VERSION, MAX_PAGE_SIDE, MAX_UPLOAD_BYTES, MODEL_VERSION, UPLOAD_COMPRESSION_BYTES,
+    MatchSettings,
+)
 from handwriting.digits import DigitModelUnavailable
 from handwriting.evaluate import load_labels
 from handwriting.language_detection import LANGUAGES, IndraRecognizer, LanguageResult, Reading, detect_languages, installed
@@ -110,6 +114,36 @@ class UploadTests(unittest.TestCase):
         upload = upload_page(png)
         self.assertEqual(max(upload.image.size), MAX_PAGE_SIDE)
         self.assertEqual(upload.image.getpixel((0, 0)), (255, 255, 255))
+
+    def test_oversized_pdf_compression_keeps_native_text_and_page_order(self):
+        noise = np.random.default_rng(7).integers(0, 256, (1800, 1800, 3), dtype=np.uint8)
+        scan = encode(Image.fromarray(noise), "JPEG", quality=100, subsampling=0)
+        printed = native_text_pdf(b"BT /F1 18 Tf 20 200 Td (Selectable text) Tj ET")
+        with closing(pdfium.PdfDocument(printed)) as document, BytesIO() as buffer:
+            with closing(document[0]) as page:
+                image = pdfium.PdfImage.new(document)
+                image.load_jpeg(BytesIO(scan), inline=True)
+                image.set_matrix(pdfium.PdfMatrix(160, 0, 0, 160, 20, 20))
+                page.insert_obj(image)
+                page.gen_content()
+            with closing(document.new_page(220, 330)):
+                pass
+            document.save(buffer)
+            contents = buffer.getvalue()
+
+        self.assertGreater(len(contents), UPLOAD_COMPRESSION_BYTES)
+        upload = load_upload("large.pdf", contents)
+        self.assertLessEqual(len(upload.compressed_contents), UPLOAD_COMPRESSION_BYTES)
+        self.assertEqual(upload.contents, contents)
+        self.assertEqual(upload.page_count, 2)
+        self.assertEqual(upload.file_hash, hashlib.sha256(contents).hexdigest())
+        with closing(pdfium.PdfDocument(upload.compressed_contents)) as compressed:
+            with closing(compressed[0]) as first, closing(first.get_textpage()) as searchable:
+                self.assertIn("Selectable text", searchable.get_text_bounded())
+            with closing(compressed[1]) as second:
+                self.assertEqual(second.get_size(), (220, 330))
+        self.assertIsNotNone(upload.page(1).pdf_ink)
+        self.assertEqual(upload.page(2).image.getextrema(), ((255, 255),) * 3)
 
     def test_pdf_page_count_and_selection(self):
         image = Image.new("RGB", (200, 300), "white")
@@ -1080,6 +1114,26 @@ class EvaluationTests(unittest.TestCase):
 
 
 class AppFlowTests(unittest.TestCase):
+    def test_large_png_is_compressed_when_uploaded(self):
+        from streamlit.testing.v1 import AppTest
+
+        image = Image.new("RGB", (2000, 1900), "white")
+        ImageDraw.Draw(image).rectangle((0, 0, 50, 50), fill="black")
+        contents = encode(image, compress_level=0)
+        self.assertGreater(len(contents), UPLOAD_COMPRESSION_BYTES)
+        file = SimpleNamespace(file_id="large-image", name="notes.png", getvalue=lambda: contents)
+        with patch("streamlit.file_uploader", return_value=file) as file_uploader:
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=60).run()
+            self.assertFalse(app.exception)
+            self.assertEqual(file_uploader.call_args.kwargs["max_upload_size"], 100)
+            self.assertTrue(any(element.value.startswith("Compressed from") for element in app.success))
+            self.assertEqual(app.get("download_button")[0].proto.label, "Download compressed file")
+            self.assertFalse(next(button for button in app.button if button.label == "Check page").disabled)
+            document = app.session_state["document"]
+            self.assertLessEqual(len(document.compressed_contents), UPLOAD_COMPRESSION_BYTES)
+            self.assertEqual(document.image.getpixel((0, 0)), (0, 0, 0))
+            self.assertEqual(document.file_hash, hashlib.sha256(contents).hexdigest())
+
     def test_exact_pdf_reference_is_shown_separately_when_style_check_skips_it(self):
         from streamlit.testing.v1 import AppTest
 
@@ -1321,7 +1375,8 @@ class AppFlowTests(unittest.TestCase):
                 app.run()
                 next(button for button in app.button if button.label == "Check page").click().run()
                 self.assertNotIn("Add PDF to profile", [button.label for button in app.button])
-                self.assertIn("Page 1: Samarth", [element.value for element in app.text])
+                self.assertIn("Samarth", [element.value for element in app.text])
+                self.assertNotIn("### Writers by page", [element.value for element in app.markdown])
                 self.assertNotIn("Languages in this PDF", [element.value for element in app.caption])
                 next(button for button in app.button if button.label == "Check all pages").click().run()
                 self.assertFalse(app.exception)
@@ -1661,52 +1716,53 @@ class AppFlowTests(unittest.TestCase):
             output_references = SampleStore(Path(folder)).output_references()
             self.assertFalse(output_references)
 
-    def test_partial_pdf_check_shows_saved_writer_and_page_assignments(self):
+    def test_check_page_shows_only_its_writer_even_after_a_pdf_summary(self):
         from streamlit.testing.v1 import AppTest
 
         pages = [make_page([f"Page {number} handwritten notes", "Several more handwritten words"])
-                 for number in range(1, 7)]
+                 for number in range(1, 4)]
         contents = encode(pages[0], "PDF", save_all=True, append_images=pages[1:])
-        document = load_upload("aryan.pdf", contents)
-        file = SimpleNamespace(file_id="partial-pdf-check", name="aryan.pdf", getvalue=lambda: contents)
-        source = UploadFile(document.file_hash, "aryan.pdf", document.page_count)
+        file = SimpleNamespace(file_id="two-saved-writers", name="notes.pdf", getvalue=lambda: contents)
+        document = load_upload(file.name, contents)
+        source = UploadFile(document.file_hash, file.name, document.page_count)
         analysis = Analysis(LanguageResult(("English",)), style(0.15))
 
         with tempfile.TemporaryDirectory() as folder:
             store = SampleStore(Path(folder))
-            writer = store.save(
-                document.page(1), "aryan pandey", analysis.languages, analysis.style,
-                source=source, page_number=1,
-            ).writer
-            for number in (2, 3):
+            for number, name in enumerate(("First writer", "Second writer"), start=1):
                 store.save(
-                    document.page(number), writer.name, analysis.languages, analysis.style,
-                    writer.id, source=source, page_number=number,
+                    document.page(number), name, analysis.languages, analysis.style,
+                    source=source, page_number=number,
                 )
-            for number in range(4, 7):
-                store.save_output_reference(document.page(number), source, number, "Program output")
+            store.save_output_reference(document.page(3), source, 3, "Program output")
 
             app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=60)
             with (patch("handwriting.config.DATA_DIR", Path(folder)),
                   patch("streamlit.file_uploader", return_value=file),
                   patch("handwriting.pipeline.analyze", return_value=analysis)):
                 app.run()
-                app.number_input[0].set_value(3).run()
                 next(button for button in app.button if button.label == "Check page").click().run()
 
                 self.assertFalse(app.exception)
-                self.assertEqual(set(app.session_state["checked_pages"]), {3})
+                self.assertEqual(set(app.session_state["checked_pages"]), {1})
                 self.assertIn("### Saved writer", [element.value for element in app.markdown])
-                self.assertIn(writer.name, [element.value for element in app.text])
+                self.assertNotIn("### Writers by page", [element.value for element in app.markdown])
+                self.assertEqual([element.value for element in app.text], ["First writer"])
+                self.assertFalse(any("Second writer" in element.value for element in app.warning))
+
+                next(button for button in app.button if button.label == "Check all pages").click().run()
+                self.assertFalse(app.exception)
                 self.assertIn("### Writers by page", [element.value for element in app.markdown])
-                self.assertTrue({
-                    "Page 1: aryan pandey",
-                    "Page 2: aryan pandey",
-                    "Page 3: aryan pandey",
-                    "Page 4: Output",
-                    "Page 5: Output",
-                    "Page 6: Output",
-                } <= {element.value for element in app.text})
+                self.assertTrue({"Page 1: First writer", "Page 2: Second writer", "Page 3: Output"}
+                                <= {element.value for element in app.text})
+
+                app.number_input[0].set_value(2).run()
+                next(button for button in app.button if button.label == "Check page").click().run()
+                self.assertFalse(app.exception)
+                self.assertEqual(set(app.session_state["checked_pages"]), {1, 2, 3})
+                self.assertNotIn("### Writers by page", [element.value for element in app.markdown])
+                self.assertIn("Second writer", [element.value for element in app.text])
+                self.assertFalse(any("First writer" in element.value for element in (*app.text, *app.warning)))
 
     def test_detected_printed_output_does_not_ask_for_writer_name(self):
         from streamlit.testing.v1 import AppTest

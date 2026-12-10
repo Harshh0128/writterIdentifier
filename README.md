@@ -4,43 +4,67 @@ Handwriting Check is a local EDI project for handwritten images and PDFs. It loo
 
 ## Run from VS Code
 
-Open this folder in VS Code. In PowerShell, build a virtual environment with Python 3.11 and select its interpreter with **Python: Select Interpreter**. These commands also work with Python 3.12 by using `python` in the first command when that is your installed interpreter.
+This is a local Streamlit application. The Streamlit UI and handwriting analysis run in one Python process; MongoDB Community Server stores writer profiles, saved pages, upload history, and approved file contents through GridFS. The browser opens at http://127.0.0.1:8501. The app does not expose a separate HTTP API or include user login.
 
-```powershell
+The current virtual environment uses Python 3.12.10 and the pinned dependencies pass pip check. The py launcher has no system Python registered on this workstation, so keep using the existing .venv. To recreate it on a fresh setup, install Python 3.11 x64 and the Python launcher from [Python for Windows](https://www.python.org/downloads/windows/), then create the environment and install the pinned dependencies:
+
+~~~powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m handwriting.models
-.\.venv\Scripts\python.exe -m streamlit run app.py
-```
+~~~
 
-Open [Handwriting Check](http://127.0.0.1:8501) if the browser does not open automatically. Configure `MONGODB_URI` as described below before launching the app. The setup command downloads about 44 MB of CPU OCR weights to `data/models/indra-ocr`. OCR runs locally; profile storage requires an Atlas connection. The project uses Indra OCR 1.2.0. [Source](https://github.com/datalab-to/indra) · [Model and license](https://huggingface.co/datalab-to/indra-ocr/tree/v1.2.0)
+The model setup downloads the CPU OCR weights to data/models/indra-ocr if they are missing. OCR and inference run locally. On a fresh checkout, create the ignored environment file with Copy-Item .env.example .env. The local MongoDB values are already set in this file; do not replace an existing .env that contains other local settings.
 
-## MongoDB Atlas persistence
+MongoDB Community Server must be running at 127.0.0.1:27017. On this workstation, MongoDB Community Server 9.0 is installed as the automatic Windows service named MongoDB. Check it with Get-Service MongoDB. If it is stopped, run net start MongoDB from an administrator terminal. For a new Windows installation, use the official [MongoDB Community Server Windows guide](https://www.mongodb.com/docs/manual/administration/install-community-windows/) and select the option to install MongoDB as a service.
 
-The app uses MongoDB by default. Create an Atlas database user with read/write access to the app database, and configure Atlas Network Access to allow your local machine and the deployed service. For local use, copy `.env.example` to `.env` and add your Atlas connection string to `MONGODB_URI`; the app loads this file automatically. `.env` is ignored by Git. URL-encode special characters in the database username or password. Never commit or share the URI. Set `MONGODB_DATABASE` if you want a database name other than `writer_identifier`.
+Start the complete local app by double-clicking start-local.bat, or run it from PowerShell:
 
-```powershell
-Copy-Item .env.example .env
-notepad .env
-```
+~~~powershell
+.\start-local.bat
+~~~
 
-For Render, set `MONGODB_URI` (and optionally `MONGODB_DATABASE`) under the service's **Environment** settings instead. Keep the URI out of the start command and repository. Use a dedicated database user and only allow the service's outbound IP addresses when your hosting plan provides stable addresses.
+To start Streamlit manually after MongoDB is running:
 
-Writer profiles, page features, upload history, output labels, confirmed page images, and PDFs explicitly approved for a writer profile are stored in Atlas. File contents use GridFS. Original PDFs are saved only after the user confirms a handwriting sample; the app does not retain an upload merely because it was checked. OCR and ONNX model weights remain separate deployment files; Atlas stores writer profiles and samples, not those model binaries. The public app has no user login, so its writer profiles are shared among visitors. Keep the service private or add access control before collecting real people's handwriting.
+~~~powershell
+$env:MONGODB_URI = "mongodb://127.0.0.1:27017/writer_identifier"
+$env:MONGODB_DATABASE = "writer_identifier"
+$env:HANDWRITING_STORAGE_BACKEND = "mongodb"
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+~~~
 
-To migrate existing local SQLite profiles and sample images, first keep the current local `data/` folder and configure `MONGODB_URI`. Preview the transfer with:
+Open http://127.0.0.1:8501. The local connection uses mongodb://127.0.0.1:27017/writer_identifier, and the MongoDB database name is writer_identifier. The app loads .env automatically. The ignored .env file must not be committed.
 
-```powershell
+## Local MongoDB persistence
+
+The app uses the local MongoDB database by default. It stores writer profiles and page references in MongoDB, and saved page images and approved original PDFs in the handwriting_files GridFS bucket. The OCR models, datasets, SQLite source database, and app assets remain local files. The app does not upload documents to an external file service.
+
+The project includes a one-time, explicit migration from the existing local SQLite store. First preview the available records, then apply the migration:
+
+~~~powershell
+$env:MONGODB_URI = "mongodb://127.0.0.1:27017/writer_identifier"
+$env:MONGODB_DATABASE = "writer_identifier"
+$env:HANDWRITING_STORAGE_BACKEND = "mongodb"
 .\.venv\Scripts\python.exe -m handwriting.migrate_mongodb --data-dir data
-```
-
-After confirming the records and destination database, explicitly run:
-
-```powershell
 .\.venv\Scripts\python.exe -m handwriting.migrate_mongodb --data-dir data --apply
-```
+~~~
 
-The migration is safe to rerun: it skips records already present in Atlas and repairs sample/profile links when a matching writer profile already exists under a different ID. It copies profile metadata, references and output page images, upload history, handwriting labels, and any original PDFs referenced by the local database. Earlier app versions did not save original PDFs, so historical uploads from those versions cannot be recovered. Migration is never run automatically when the app starts. The SQLite backend can be selected with `HANDWRITING_STORAGE_BACKEND=sqlite` for local tests only; it is not the persistent deployment backend.
+The migration skips records already present in MongoDB and repairs sample/profile links when a matching writer profile exists under another ID. It copies profile metadata, page references, upload history, handwriting labels, saved page images, and any original PDFs referenced by SQLite. Earlier app versions did not save original PDFs, so those historical files cannot be recovered. Migration never runs automatically at app startup. The SQLite backend remains available for tests by setting HANDWRITING_STORAGE_BACKEND=sqlite.
+
+To install MongoDB Database Tools on another Windows computer, download the Windows x86_64 ZIP from the [official Database Tools download center](https://www.mongodb.com/try/download/database-tools), extract its bin folder, and add that folder to PATH. Verify the installation with mongodump --version. This workstation has Database Tools 100.20.1 installed under LocalAppData.
+
+To create a local database backup outside the repository, use a new destination each time:
+
+~~~powershell
+$toolBin = Join-Path $env:LOCALAPPDATA "HandwritingCheck\mongodb-database-tools\unpacked\mongodb-database-tools-windows-x86_64-100.20.1\bin"
+$env:Path = "$toolBin;$env:Path"
+$backup = Join-Path $env:LOCALAPPDATA ("HandwritingCheck\migration-backups\writer_identifier-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+mongodump --uri "mongodb://127.0.0.1:27017/writer_identifier" --gzip --out $backup
+~~~
+
+Keep the backup directory private. Restore only into an empty database after verifying the destination; do not use mongorestore with --drop on an existing database.
+
+Writer profiles are local to this computer and shared with anyone who can access the local app. Use pages from people who agreed to contribute, and verify each writer label before saving.
 
 ## Run the trained model demo
 
@@ -96,7 +120,7 @@ Choose **Marathi word transcription** in the demo to read labeled Marathi word c
 
 ## Use the app
 
-1. Upload a JPG, JPEG, PNG, or PDF up to 10 MB. For a multi-page PDF, use **PDF page** to preview a page.
+1. Upload a JPG, JPEG, PNG, or PDF up to 100 MB. Files over 10 MB are compressed automatically when possible. Use **Download compressed file** to keep the smaller copy. For a multi-page PDF, use **PDF page** to preview a page.
 2. Select **Check page** to compare one page or **Check all pages** to compare the full PDF. Matching compares region shapes, repeated letters, and handwritten digits across each writer's saved styles. A unique match above 70% appears as **Closest writer**. At 70% or below, the writer-name dialog opens when the page has enough handwriting to save. Use **Enter writer name** to reopen the dialog or verify a readable page that automatic matching skipped. Previously confirmed pages show the saved writer.
 3. **Detected languages** shows a shared language once and lists languages by page when they differ. A PDF with one identified writer shows that name once. When pages match different profiles, **Writers by page** lists the names beside their pages. Pages that need writer review are labeled **Name needed**.
 4. Check all PDF pages before saving. A PDF can include multiple languages in one writer's profile. Select **All pages are by the same writer** only if you can verify the whole PDF, then confirm the profile. If pages match different writers, save each verified page separately to its writer's profile; the app blocks saving the entire PDF as one writer.
@@ -105,7 +129,7 @@ Choose **Marathi word transcription** in the demo to read labeled Marathi word c
 
 When separate sections of a page strongly match different saved writers, **Likely writers** shows a warning and lists the matching names. Use one person's handwriting per saved reference page.
 
-Use pages from people who agreed to contribute and verify each writer label before saving. New Atlas deployments start with an empty writer database until you run the explicit migration above. Confirmed PDFs and page samples persist across service restarts in Atlas. The local `data/` folder is still used for OCR models and is ignored by Git; set `HANDWRITING_DATA_DIR` before model setup and launch if you want a different local folder.
+Use pages from people who agreed to contribute and verify each writer label before saving. This local app has no user login; anyone with access to the local instance can use its writer profiles. Confirmed PDFs and page samples persist in local MongoDB. The local data folder is still used for OCR models and is ignored by Git; set HANDWRITING_DATA_DIR before model setup and launch if you want a different local folder.
 
 ## How the check works
 

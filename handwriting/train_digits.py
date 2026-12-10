@@ -47,11 +47,12 @@ def batches(images, labels, *, shuffle=False):
 def evaluate(model, data):
     correct, confidence = [], []
     model.eval()
+    device = next(model.parameters()).device
     with torch.inference_mode():
         for images, labels in data:
-            scores, prediction = model(images.float() / 255).softmax(dim=1).max(dim=1)
-            correct.extend((prediction == labels).numpy())
-            confidence.extend(scores.numpy())
+            scores, prediction = model(images.to(device, dtype=torch.float32) / 255).softmax(dim=1).max(dim=1)
+            correct.extend((prediction.cpu() == labels).numpy())
+            confidence.extend(scores.cpu().numpy())
     return np.asarray(correct), np.asarray(confidence)
 
 
@@ -98,7 +99,7 @@ def upload_test(model, images, labels):
             "correct": int((accepted & (prediction == labels[indices])).sum())}
 
 
-def train(dataset: Path, target: Path, epochs: int):
+def train(dataset: Path, target: Path, epochs: int, *, device: str = "cpu"):
     digest = hashlib.sha256(dataset.read_bytes()).hexdigest()
     if digest != MNIST_SHA256:
         raise ValueError("The dataset checksum differs from the published Keras MNIST checksum.")
@@ -110,7 +111,7 @@ def train(dataset: Path, target: Path, epochs: int):
                                                 random_state=SEED, stratify=train_labels)
     training_batches = batches(training[train_ids], train_labels[train_ids], shuffle=True)
     validation = batches(training[validation_ids], train_labels[validation_ids])
-    model = build_model()
+    model = build_model().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
     loss = nn.CrossEntropyLoss()
     best_accuracy, best_epoch, best_weights = -1.0, 0, None
@@ -118,7 +119,7 @@ def train(dataset: Path, target: Path, epochs: int):
         model.train()
         for images, labels in training_batches:
             optimizer.zero_grad()
-            loss(model(images.float() / 255), labels).backward()
+            loss(model(images.to(device, dtype=torch.float32) / 255), labels.to(device)).backward()
             optimizer.step()
         accuracy = float(evaluate(model, validation)[0].mean())
         print(f"Epoch {epoch}/{epochs} validation accuracy {accuracy:.2%}", flush=True)
@@ -131,7 +132,7 @@ def train(dataset: Path, target: Path, epochs: int):
     test_images = np.stack([normalize_digit(image) for image in original_test])
     with TemporaryDirectory(dir=target.parent) as directory:
         path = Path(directory) / target.name
-        export_model(model, path, cutoff)
+        export_model(model.cpu(), path, cutoff)
         exported = DigitRecognizer(path)
         predictions, scores = exported.predict(test_images)
         correct = predictions == test_labels
@@ -157,12 +158,17 @@ def main():
     parser.add_argument("--dataset", type=Path, default=DIGIT_DATASET)
     parser.add_argument("--output", type=Path, default=DIGIT_MODEL)
     parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
     if args.epochs < 1:
         parser.error("--epochs must be positive")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable. Connect to a GPU runtime or select CPU.")
     torch.set_num_threads(4)
     torch.manual_seed(SEED)
-    metrics = train(args.dataset, args.output, args.epochs)
+    hardware = torch.cuda.get_device_name() if args.device == "cuda" else "CPU"
+    print(f"Training handwritten digits on {hardware}.", flush=True)
+    metrics = train(args.dataset, args.output, args.epochs, device=args.device)
     report = json.dumps(metrics, indent=2) + "\n"
     (args.dataset.parent / "evaluation.json").write_text(report, encoding="utf-8")
     print(report, end="")

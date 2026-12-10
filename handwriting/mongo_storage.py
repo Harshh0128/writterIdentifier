@@ -42,7 +42,7 @@ def mongo_operation(function: Callable[..., T]) -> Callable[..., T]:
         try:
             return function(*args, **kwargs)
         except PyMongoError as error:
-            raise StorageError("MongoDB operation failed. Check the Atlas connection and database permissions.") from error
+            raise StorageError("MongoDB operation failed. Check the local MongoDB service and database permissions.") from error
 
     return wrapped
 
@@ -59,7 +59,7 @@ def timestamp(value: str | datetime | None = None) -> datetime:
 class MongoSampleStore:
     def __init__(self, uri: str, database_name: str = "writer_identifier", *, client=None):
         if not uri and client is None:
-            raise StorageError("Set the MONGODB_URI environment variable to connect to MongoDB Atlas.")
+            raise StorageError("Set the MONGODB_URI environment variable to connect to MongoDB.")
         try:
             self.client = client or MongoClient(
                 uri,
@@ -81,7 +81,7 @@ class MongoSampleStore:
             if getattr(self, "client", None) is not None:
                 self.client.close()
             raise StorageError(
-                "Could not connect to MongoDB. Check MONGODB_URI and the Atlas network access list."
+                "Could not connect to MongoDB. Check that the local service is running and verify MONGODB_URI."
             ) from error
 
     def _ensure_indexes(self):

@@ -71,7 +71,7 @@ def split_scores(rows, predicted):
     return scores
 
 
-def fit(samples, rows, alphabet, epochs, training, development, initial=None):
+def fit(samples, rows, alphabet, epochs, training, development, initial=None, *, device="cpu"):
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -100,21 +100,22 @@ def fit(samples, rows, alphabet, epochs, training, development, initial=None):
             for layer, (weight, bias) in zip(layers, initial.layers, strict=True):
                 layer.weight.copy_(torch.from_numpy(weight.transpose(2, 1, 0)))
                 layer.bias.copy_(torch.from_numpy(bias))
+    layers.to(device)
     optimizer = torch.optim.AdamW(layers.parameters(), lr=0.0005 if initial else 0.002, weight_decay=0.03)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs, eta_min=0.00025)
 
     def predictions(indices, training_mode=False):
-        batch = pad_sequence([inputs[i] for i in indices], batch_first=True).transpose(1, 2)
-        lengths = torch.tensor([input_lengths[i] for i in indices])
-        mask = (torch.arange(batch.shape[-1])[None, :] < lengths[:, None])[:, None, :]
+        batch = pad_sequence([inputs[i] for i in indices], batch_first=True).transpose(1, 2).to(device)
+        lengths = torch.tensor([input_lengths[i] for i in indices], device=device)
+        mask = (torch.arange(batch.shape[-1], device=device)[None, :] < lengths[:, None])[:, None, :]
         for layer in layers[:-1]:
             batch = F.dropout(layer(batch).relu(), p=0.17, training=training_mode) * mask
-        baseline = pad_sequence([base_scores[i] for i in indices], batch_first=True)
+        baseline = pad_sequence([base_scores[i] for i in indices], batch_first=True).to(device)
         return layers[-1](batch).transpose(1, 2) + baseline * 0.5
 
     def snapshot():
-        saved = tuple((layer.weight.detach().numpy().transpose(2, 1, 0).copy(),
-                       layer.bias.detach().numpy().copy()) for layer in layers)
+        saved = tuple((layer.weight.detach().cpu().numpy().transpose(2, 1, 0).copy(),
+                       layer.bias.detach().cpu().numpy().copy()) for layer in layers)
         return VisualDecoder(alphabet, saved, words)
 
     def development_score():
@@ -122,7 +123,7 @@ def fit(samples, rows, alphabet, epochs, training, development, initial=None):
         with torch.no_grad():
             for offset in range(0, len(development), 48):
                 batch = development[offset:offset + 48]
-                for index, scores in zip(batch, predictions(batch).numpy(), strict=True):
+                for index, scores in zip(batch, predictions(batch).cpu().numpy(), strict=True):
                     results.append(greedy_read(scores[:input_lengths[index]], alphabet)[0])
         return score(dev_labels, results)
 
@@ -135,7 +136,7 @@ def fit(samples, rows, alphabet, epochs, training, development, initial=None):
             batch = sampled[offset:offset + 32]
             logits = predictions(batch, training_mode=True)
             targets = [labels[i] for i in batch]
-            loss = F.ctc_loss(logits.log_softmax(-1).transpose(0, 1), torch.cat(targets),
+            loss = F.ctc_loss(logits.log_softmax(-1).transpose(0, 1), torch.cat(targets).to(device),
                               [input_lengths[i] for i in batch], [len(target) for target in targets], zero_infinity=True)
             optimizer.zero_grad()
             loss.backward()
@@ -156,6 +157,7 @@ def main():
     parser.add_argument("train", type=Path)
     parser.add_argument("validation", type=Path)
     parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--output-dir", type=Path, default=MODEL_DIR)
     parser.add_argument("--reuse-weights", action="store_true", help="Calibrate decoding using an existing visual decoder.")
     parser.add_argument("--devanagari-archive", type=Path, help="Supplement Marathi training with isolated DEVA-C-SET glyphs.")
@@ -166,6 +168,13 @@ def main():
     if (args.devanagari_archive and args.language != "Marathi"
             or args.reuse_weights and (args.fine_tune or args.devanagari_archive)):
         parser.error("Archive samples support Marathi training. Reuse-weights only recalibrates decoding.")
+    hardware = "CPU"
+    if args.device == "cuda" and not args.reuse_weights:
+        import torch
+
+        if not torch.cuda.is_available():
+            parser.error("CUDA is unavailable. Connect to a GPU runtime or select CPU.")
+        hardware = torch.cuda.get_device_name()
 
     recognizer = IndraRecognizer(use_visual_decoders=False)
     engine = recognizer.engine
@@ -204,8 +213,9 @@ def main():
             print(f"Added {auxiliary_count:,} deduplicated archive glyphs from the training split.", flush=True)
         print(f"Extracting visual features for {args.language}.", flush=True)
         samples = extract(encoder, training, columns)
+        print(f"Training the {args.language} OCR decoder on {hardware}.", flush=True)
         decoder = fit(samples, training, alphabet, args.epochs, fit_indices, development,
-                      initial=incumbent if args.fine_tune else None)
+                      initial=incumbent if args.fine_tune else None, device=args.device)
         dev_rows = [training[i] for i in development]
         dev_samples = [samples[i] for i in development]
 
