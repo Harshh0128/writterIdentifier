@@ -4,7 +4,7 @@ Handwriting Check is a local EDI project for handwritten images and PDFs. It loo
 
 ## Run from VS Code
 
-This is a local Streamlit application. The Streamlit UI and handwriting analysis run in one Python process; MongoDB Community Server stores writer profiles, saved pages, upload history, and approved file contents through GridFS. The browser opens at http://127.0.0.1:8501. The app does not expose a separate HTTP API or include user login.
+This is a local Streamlit application. The Streamlit UI and handwriting analysis run in one Python process; MongoDB Community Server stores writer profiles, saved pages, upload history, and approved file contents through GridFS. The browser opens at http://127.0.0.1:8501 when port 8501 is available. The app does not expose a separate HTTP API or include user login.
 
 The current virtual environment uses Python 3.12.10 and the pinned dependencies pass pip check. The py launcher has no system Python registered on this workstation, so keep using the existing .venv. To recreate it on a fresh setup, install Python 3.11 x64 and the Python launcher from [Python for Windows](https://www.python.org/downloads/windows/), then create the environment and install the pinned dependencies:
 
@@ -18,11 +18,15 @@ The model setup downloads the CPU OCR weights to data/models/indra-ocr if they a
 
 MongoDB Community Server must be running at 127.0.0.1:27017. On this workstation, MongoDB Community Server 9.0 is installed as the automatic Windows service named MongoDB. Check it with Get-Service MongoDB. If it is stopped, run net start MongoDB from an administrator terminal. For a new Windows installation, use the official [MongoDB Community Server Windows guide](https://www.mongodb.com/docs/manual/administration/install-community-windows/) and select the option to install MongoDB as a service.
 
-Start the complete local app by double-clicking start-local.bat, or run it from PowerShell:
+Start the app by double-clicking `start-local.bat` or running this command from the project folder in Command Prompt or PowerShell:
 
-~~~powershell
+~~~bat
 .\start-local.bat
 ~~~
+
+The launcher uses `.venv\Scripts\python.exe`, which has the project's OCR dependencies. Streamlit picks the next available port if port 8501 is in use.
+
+With MongoDB running, you can also enter `streamlit run app.py` in Command Prompt from the project folder. The local `streamlit.cmd` runs Streamlit through `.venv`. In PowerShell, enter `.\streamlit.cmd run app.py` to use the same launcher.
 
 To start Streamlit manually after MongoDB is running:
 
@@ -33,7 +37,7 @@ $env:HANDWRITING_STORAGE_BACKEND = "mongodb"
 .\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
 ~~~
 
-Open http://127.0.0.1:8501. The local connection uses mongodb://127.0.0.1:27017/writer_identifier, and the MongoDB database name is writer_identifier. The app loads .env automatically. The ignored .env file must not be committed.
+Open the URL printed by Streamlit. The local connection uses mongodb://127.0.0.1:27017/writer_identifier, and the MongoDB database name is writer_identifier. The app loads .env automatically. The ignored .env file must not be committed.
 
 ## Local MongoDB persistence
 

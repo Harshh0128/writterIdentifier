@@ -5,9 +5,19 @@ import os
 import sqlite3
 from dataclasses import dataclass, replace
 from html import escape
+from importlib.util import find_spec
 from pathlib import Path
 
 import streamlit as st
+
+if __name__ == "__main__" and find_spec("indra_ocr") is None:
+    st.error(
+        "Indra OCR is missing from the Python environment running this app. "
+        "Run the following command from the Windows project folder to use the project's `.venv`."
+    )
+    st.code(r".\.venv\Scripts\python.exe -m streamlit run app.py", language="bat")
+    st.caption("If you are setting up a new environment, install the packages in `requirements.txt` first.")
+    st.stop()
 
 from handwriting.config import (
     DATA_DIR, MAX_UPLOAD_MB, MODEL_VERSION, UPLOAD_COMPRESSION_BYTES, UPLOAD_COMPRESSION_MB,
